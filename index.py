@@ -14,11 +14,41 @@ from sqlalchemy.orm import sessionmaker, Session
 # Config
 SECRET_KEY = os.environ.get("SECRET_KEY", "supersecretkey_change_me")
 ALGORITHM = "HS256"
+from datetime import datetime, timedelta
+import os
+from typing import Optional
+
+from fastapi import FastAPI, Depends, HTTPException, status, UploadFile, File, BackgroundTasks
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from jose import JWTError, jwt
+from passlib.context import CryptContext
+from pydantic import BaseModel, EmailStr
+from sqlalchemy import Column, Integer, String, create_engine
+from sqlalchemy.ext.declarative import declarative_base
+from sqlalchemy.orm import sessionmaker, Session
+
+import smtplib
+import ssl
+
+# Config
+SECRET_KEY = os.environ.get("SECRET_KEY", "supersecretkey_change_me")
+ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 24
 
 BASE_DIR = os.path.dirname(__file__)
 UPLOAD_DIR = os.path.join(BASE_DIR, "uploads")
 os.makedirs(UPLOAD_DIR, exist_ok=True)
+
+
+SMTP_USER = "pankaj2001gkp@gmail.com"
+SMTP_PASS = "gghk ydos hjbp nigl"
+
+
+SMTP_HOST = os.environ.get("SMTP_HOST", "smtp.gmail.com")
+SMTP_PORT = int(os.environ.get("SMTP_PORT", "465"))
+SMTP_USER = os.environ.get("SMTP_USER", SMTP_USER)
+SMTP_PASS = os.environ.get("SMTP_PASS", SMTP_PASS)
+FROM_EMAIL = os.environ.get("FROM_EMAIL", SMTP_USER)
 
 # Database
 SQLALCHEMY_DATABASE_URL = f"sqlite:///{os.path.join(BASE_DIR, 'users.db')}"
@@ -41,11 +71,9 @@ class User(Base):
 
 Base.metadata.create_all(bind=engine)
 
-# Security
-# Use pbkdf2_sha256 which does not rely on the bcrypt C backend
-# and has no 72-byte password length limitation.
+
 pwd_context = CryptContext(schemes=["pbkdf2_sha256"], deprecated="auto")
-# Use HTTP Bearer scheme so Swagger UI's Authorize button accepts the token
+
 bearer_scheme = HTTPBearer()
 
 app = FastAPI(title="User Auth + Profile API")
@@ -143,8 +171,33 @@ class LoginRequest(BaseModel):
     password: str
 
 
+def _send_via_smtp(subject: str, recipient: str, body: str):
+    if not SMTP_HOST:
+        raise RuntimeError("SMTP_HOST not configured")
+    context = ssl.create_default_context()
+    message = f"From: {FROM_EMAIL}\r\nTo: {recipient}\r\nSubject: {subject}\r\n\r\n{body}"
+    if SMTP_PORT == 465:
+        with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, context=context) as server:
+            if SMTP_USER and SMTP_PASS:
+                server.login(SMTP_USER, SMTP_PASS)
+            server.sendmail(FROM_EMAIL, [recipient], message)
+    else:
+        with smtplib.SMTP(SMTP_HOST, SMTP_PORT) as server:
+            server.starttls(context=context)
+            if SMTP_USER and SMTP_PASS:
+                server.login(SMTP_USER, SMTP_PASS)
+            server.sendmail(FROM_EMAIL, [recipient], message)
+
+
+def send_email(subject: str, recipient: str, body: str):
+    try:
+        _send_via_smtp(subject, recipient, body)
+    except Exception as exc:
+        print("Failed to send email:", exc)
+
+
 @app.post("/register", response_model=UserOut)
-def register(user_in: UserCreate, db: Session = Depends(get_db)):
+def register(user_in: UserCreate, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
     existing = get_user_by_email(db, user_in.email)
     if existing:
         raise HTTPException(status_code=400, detail="Email already registered")
@@ -160,6 +213,11 @@ def register(user_in: UserCreate, db: Session = Depends(get_db)):
     db.add(user)
     db.commit()
     db.refresh(user)
+
+    subject = "Welcome to the service"
+    body = f"Hi {user.first_name or user.email},\n\nThanks for registering.\n\nRegards."
+    background_tasks.add_task(send_email, subject, user.email, body)
+
     return user
 
 
@@ -182,10 +240,10 @@ def read_profile(current_user: User = Depends(get_current_user)):
 @app.put("/profile/me", response_model=UserOut)
 def update_profile(
     user_update: UserCreate,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    # Only update allowed fields except password handling
     current_user.first_name = user_update.first_name
     current_user.last_name = user_update.last_name
     current_user.age = user_update.age
@@ -195,6 +253,10 @@ def update_profile(
     db.add(current_user)
     db.commit()
     db.refresh(current_user)
+
+    subject = "Your profile was updated"
+    body = f"Hi {current_user.first_name or current_user.email},\n\nYour profile information was updated. If this wasn't you, please contact support.\n\nRegards."
+    background_tasks.add_task(send_email, subject, current_user.email, body)
     return current_user
 
 
@@ -212,7 +274,10 @@ def upload_profile_photo(file: UploadFile = File(...), db: Session = Depends(get
 
 
 @app.delete("/profile/me", status_code=204)
-def delete_profile(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+def delete_profile(background_tasks: BackgroundTasks, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    subject = "Account deleted"
+    body = f"Hi {current_user.first_name or current_user.email},\n\nYour account has been deleted. We're sorry to see you go.\n\nRegards."
+    background_tasks.add_task(send_email, subject, current_user.email, body)
     db.delete(current_user)
     db.commit()
     return None
